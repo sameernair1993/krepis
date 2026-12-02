@@ -4,7 +4,7 @@ import type { CommandRecord } from './types.ts';
 
 /**
  * Request input of a unit of work (a parsed body, query string, route parameters, GraphQL variables), read lazily
- * because bodies are parsed after the unit begins. KR-S001 compares operator objects in filters against it, in memory.
+ * because bodies are parsed after the unit begins. KR-S001 and KR-S003 compare filters against it, in memory.
  */
 export interface InputSource {
   source: string;
@@ -12,6 +12,9 @@ export interface InputSource {
   /** Last value read, and the operator objects found in it. */
   seen?: unknown;
   ops?: Record<string, unknown>[];
+  /** Strings in the last value read that contain a regular-expression metacharacter (KR-S003). */
+  patterns?: string[];
+  patternsOf?: unknown;
 }
 
 /**

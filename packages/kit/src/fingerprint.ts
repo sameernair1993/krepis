@@ -144,7 +144,7 @@ const stageName = (stage: unknown): string | undefined => {
 };
 
 /** The `$match` body of a find-shaped pipeline (Prisma sends every read this way); undefined for any other. */
-function findShapedMatch(pipeline: unknown): unknown {
+export function findShapedMatch(pipeline: unknown): unknown {
   if (!Array.isArray(pipeline) || stageName(pipeline[0]) !== '$match') return undefined;
   if (!pipeline.slice(1).every((s) => FIND_STAGES.has(stageName(s) ?? ''))) return undefined;
   return (pipeline[0] as { $match: unknown }).$match;

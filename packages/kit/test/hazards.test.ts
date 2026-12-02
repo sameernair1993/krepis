@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MongoClient, type Db } from 'mongodb';
+import { Binary, MongoClient, ObjectId, type Db } from 'mongodb';
 import { captureFiles, ciFindings, formatAnalysis, formatFinding, groupFindings, loadCaptures, observe, type HazardFinding, type ObserveOptions } from '../src/index.ts';
 import { URI } from './helpers.ts';
 
@@ -25,10 +25,10 @@ after(async () => {
 });
 
 /** Hazard findings of one unit of work; KR-S004 (every users read returns passwordHash) only when asked for. */
-async function hazards(fn: () => Promise<unknown>, options: ObserveOptions = { hazards: true }, withS004 = false): Promise<HazardFinding[]> {
+async function hazards(fn: (obs: ReturnType<typeof observe>) => Promise<unknown>, options: ObserveOptions = { hazards: true }, withS004 = false): Promise<HazardFinding[]> {
   const obs = observe(client, options);
   try {
-    await obs.run('test', fn);
+    await obs.run('test', () => fn(obs));
     return obs.hazardFindings.filter((f) => withS004 || f.rule !== 'KR-S004');
   } finally {
     obs.detach();
@@ -80,6 +80,20 @@ test('H2b KR-S001 not raised when one call site dispatches different queries (a 
   assert.deepEqual(rules(injected), ['KR-S001'], 'the same query through the same helper is still flagged');
 });
 
+test('H2d KR-S001 not raised when a call site batches a value into $in; $nin still is', async () => {
+  const lookup = async (email: unknown) => await db.collection('users').find({ email }).toArray();
+  const batched = await hazards(async () => {
+    await lookup('u1@example.com');
+    await lookup({ $in: ['u1@example.com', 'u2@example.com'] });
+  });
+  assert.deepEqual(batched, []);
+  const negated = await hazards(async () => {
+    await lookup('u1@example.com');
+    await lookup({ $nin: ['u1@example.com'] });
+  });
+  assert.deepEqual(negated.map((f) => [f.rule, f.operators.join()]), [['KR-S001', '$nin']]);
+});
+
 test('H2c KR-S001 from request input: one request is enough, from any line; operators the code builds are not', async () => {
   const users = db.collection('users');
   // Returned unawaited, so the call site is the caller's line, which differs per request below.
@@ -128,14 +142,28 @@ test('H3 KR-S002: $where and $function, once per shape', async () => {
   assert.deepEqual(found.map((f) => f.operators[0]).sort(), ['$function', '$where']);
 });
 
-test('H4 KR-S003: an unanchored pattern on a field; an anchored one is fine', async () => {
-  const found = await hazards(async () => {
-    await db.collection('users').find({ name: /^user/ }).toArray();
-    await db.collection('users').find({ email: { $regex: 'example' } }).toArray();
-  });
-  assert.deepEqual(rules(found), ['KR-S003']);
-  assert.deepEqual(found[0]!.fields, ['email']);
-  assert.equal(found[0]!.severity, 'info');
+test('H4 KR-S003: a pattern containing a string the client sent; escaped, plain or code-built patterns are fine', async () => {
+  const users = db.collection('users');
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // A fresh observer per case: KR-S003 is reported once per shape.
+  const s003 = async (q: string | undefined, query: (q: string) => Promise<unknown>, options: ObserveOptions = { hazards: true }) =>
+    (await hazards(async (obs) => {
+      if (q !== undefined) obs.input('body', { q });
+      await query(q ?? '');
+    }, options)).filter((f) => f.rule === 'KR-S003');
+
+  const raw = await s003('a.*', (q) => users.find({ name: { $regex: q } }).toArray());
+  assert.deepEqual(raw.map((f) => [f.severity, f.fields.join(), f.input, f.operators.join()]), [['warn', 'name', 'body', '$regex']]);
+  assert.match(formatFinding(raw[0]!), /contains, unescaped, a string the client sent in the request's body/);
+  assert.equal((await s003('a.*', (q) => users.find({ name: { $regex: '^' + q } }).toArray())).length, 1, 'a prefix built from input');
+  assert.equal((await s003('a.*', (q) => users.find({ name: new RegExp(q, 'i') }).toArray())).length, 1, 'a RegExp built from input');
+  const inOr = await s003('a.*', (q) => users.find({ $or: [{ name: { $regex: q } }, { email: 'x' }] }).toArray());
+  assert.deepEqual(inOr.map((f) => f.fields.join()), ['name']);
+
+  assert.deepEqual(await s003('a.*', (q) => users.find({ name: { $regex: escape(q) } }).toArray()), [], 'escaped');
+  assert.deepEqual(await s003('acct', (q) => users.find({ name: { $regex: q } }).toArray()), [], 'no metacharacter');
+  assert.deepEqual(await s003(undefined, () => users.find({ name: /user/ }).toArray()), [], 'no input recorded');
+  assert.deepEqual(await s003('a.*', (q) => users.find({ name: { $regex: q } }).toArray(), {}), [], 'opt-in');
 });
 
 test('H5 KR-S004: sensitive fields named by path, not by value; a projection removes them', async () => {
@@ -145,6 +173,19 @@ test('H5 KR-S004: sensitive fields named by path, not by value; a projection rem
   }, { hazards: true }, true);
   assert.deepEqual(rules(found), ['KR-S004']);
   assert.deepEqual(found[0]!.fields, ['passwordHash', 'profile.apiKey']);
+});
+
+test('H5b KR-S004: counts, flags, ids and null are not secrets; a field the filter looked up by is not reported', async () => {
+  const keys = db.collection('keys');
+  await keys.insertOne({
+    kind: 'a', tokenCount: 3, apiKeyId: new ObjectId(), tokenExpired: true, secretNote: null,
+    apiToken: 'tok', tokenBlob: new Binary(Buffer.from('x')), secrets: { a: 1 },
+  });
+  const found = await hazards(async () => {
+    await keys.find({ kind: 'a' }).toArray();
+    await keys.find({ apiToken: 'tok' }).toArray();
+  }, { hazards: true }, true);
+  assert.deepEqual(found.map((f) => f.fields.join()), ['apiToken,tokenBlob,secrets', 'tokenBlob,secrets']);
 });
 
 test('H6 KR-P006: a find without a limit over the threshold; a limit, or a small result, is fine', async () => {
@@ -157,12 +198,27 @@ test('H6 KR-P006: a find without a limit over the threshold; a limit, or a small
   assert.equal(found[0]!.returned, 20, 'getMore batches are counted');
 });
 
+test('H6b KR-P006: an aggregate without $limit, $count or $sample; bounded or non-read pipelines are fine', async () => {
+  const users = db.collection('users');
+  const found = await hazards(async () => {
+    await users.aggregate([{ $match: { name: { $exists: true } } }], { cursor: { batchSize: 5 } }).toArray();
+    await users.aggregate([{ $match: {} }, { $limit: 15 }]).toArray();
+    await users.aggregate([{ $match: {} }, { $count: 'n' }]).toArray();
+    await users.aggregate([{ $sample: { size: 15 } }]).toArray();
+    await users.aggregate([{ $indexStats: {} }]).toArray();
+    await users.aggregate([{ $match: { email: /^u2/ } }]).toArray();
+  }, { hazards: { unboundedReadThreshold: 10 } });
+  assert.deepEqual(found.map((f) => [f.rule, f.command, f.returned]), [['KR-P006', 'aggregate', 20]]);
+  assert.match(formatFinding(found[0]!), /has no limit \(\$limit, \$count or \$sample\) and returned 20 documents/);
+});
+
 test('H7 KR-S001 and KR-S002 are on by default, the rest opt-in; false or KREPIS_HAZARDS=0 turns all off', async () => {
-  const mixed = async () => {
+  const mixed = async (obs: ReturnType<typeof observe>) => {
+    obs.input('body', { q: 'user.*' });
     await byEmail('u1@example.com');
     await byEmail({ $ne: null });
     await db.collection('users').find({ $where: 'true' }).toArray().catch(() => []);
-    await db.collection('users').find({ name: /user/ }).toArray();
+    await db.collection('users').find({ name: { $regex: 'user.*' } }).toArray();
     await db.collection('users').find({}).toArray();
   };
   assert.deepEqual(rules(await hazards(mixed, {}, true)), ['KR-S001', 'KR-S002']);
@@ -182,25 +238,26 @@ test('H7 KR-S001 and KR-S002 are on by default, the rest opt-in; false or KREPIS
   }
 });
 
-test('H8 captured without values; S001, S002 and P006 fail CI, S003 and S004 are info', async () => {
+test('H8 captured without values; S001, S002, S003 and P006 fail CI, S004 is info', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'krepis-hazards-'));
   try {
     const obs = observe(client, { capture: dir, hazards: { unboundedReadThreshold: 10 } });
     await obs.run('POST /login', async () => {
+      obs.input('body', { q: 'secret-pat.*' });
       await byEmail('secret-address@example.com');
       await byEmail({ $gt: '' });
       await db.collection('users').find({ $where: 'this.email == "secret-where"' }).toArray().catch(() => []);
-      await db.collection('users').find({ name: /secret-pattern/ }).toArray();
+      await db.collection('users').find({ name: { $regex: 'secret-pat.*' } }).toArray();
       await db.collection('users').find({}).toArray();
     });
     obs.detach();
     const text = readdirSync(dir).map((f) => readFileSync(join(dir, f), 'utf8')).join('');
-    for (const value of ['secret-address', 'secret-where', 'secret-pattern']) assert.ok(!text.includes(value), `${value} reached the capture`);
+    for (const value of ['secret-address', 'secret-where', 'secret-pat']) assert.ok(!text.includes(value), `${value} reached the capture`);
     const loaded = loadCaptures(captureFiles([dir]));
     assert.deepEqual([...new Set(loaded.hazards.map((h) => h.rule))].sort(), ['KR-P006', 'KR-S001', 'KR-S002', 'KR-S003', 'KR-S004']);
-    assert.deepEqual(ciFindings(loaded).map((f) => f.rule).sort(), ['KR-P006', 'KR-S001', 'KR-S002']);
+    assert.deepEqual(ciFindings(loaded).map((f) => f.rule).sort(), ['KR-P006', 'KR-S001', 'KR-S002', 'KR-S003']);
     const report = formatAnalysis(loaded, groupFindings(loaded.findings));
-    assert.match(report, /hazard\(s\): 3 injection, server-side JavaScript or unbounded read; \d+ info/);
+    assert.match(report, /hazard\(s\): 4 injection, server-side JavaScript, regex from input or unbounded read; \d+ info/);
     assert.match(report, /KR-S001 operator injection signal {2}in POST \/login/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

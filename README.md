@@ -4,7 +4,7 @@
 
 <p align="center">A typed data layer for MongoDB on Node.js, and an analyser that looks for N+1 queries in an existing app.</p>
 
-> **Status: alpha.** Built, tested and published to npm, but not yet used in production. APIs may change before v0.1. Feedback and issues are welcome.
+> **Status: 0.1.** Built, tested and published to npm, but not yet used in production. While the version is 0.x, a minor release may change APIs; a patch release will not. Feedback and issues are welcome.
 
 ## What it is
 
@@ -111,7 +111,7 @@ npx krepis analyze --fail   # exit 1 when one is found, for CI
 - **Evidence for each finding.** An N+1 finding needs proof that an earlier read supplied the looked-up values. Lookups that only repeat are listed separately, as information.
 - **In tests and CI.** `expectQueries(observer, { max: 3 }, fn)` fails a test that issues too many queries. `--baseline` fails only on new findings, and `--format markdown` or `sarif` writes a pull request summary or a code scanning report.
 - **Security signals by default.** A call site that receives operator objects where it otherwise receives values (operator injection signal) and server-side JavaScript are reported without configuration.
-- **Opt-in checks.** `explain: true` reports collection scans, in-memory sorts and unindexed `$lookup`s with a suggested index. `hazards: true` adds unanchored regular expressions, sensitive-looking fields in results and large reads without a limit.
+- **Opt-in checks.** `explain: true` reports collection scans, in-memory sorts and unindexed `$lookup`s with a suggested index. `hazards: true` adds regular expressions built from request input, sensitive-looking fields in results and large reads without a limit.
 - **Frameworks.** Express and NestJS on Express, Fastify, Koa, Hono and Apollo Server.
 - **Optional runtime batching.** With `optimize: 'safe'`, `_id` lookups in a loop within one request are batched and identical reads are answered once. `packages/kit/bench/autobatch.ts` measures the effect.
 - **Overhead.** Commands outside a unit of work are not analysed, and `sampleRate` limits how many units are. `packages/kit/bench/overhead.ts` measures the cost on your machine. The handlers are wrapped so that an internal error is counted rather than thrown into your app, and `KREPIS_DISABLED=1` turns it off.
@@ -124,9 +124,11 @@ npx krepis analyze --fail   # exit 1 when one is found, for CI
 
 ## Limitations
 
-- Alpha releases only, and not yet used in production by anyone.
+- Not yet used in production by anyone.
 - CI runs the test suite against MongoDB 8.0 only. The 7.0 and 9.0 server runs are done locally before a release.
-- The analyser's default finding is N+1 (with repeated lookups as information). The index and hazard checks are opt-in and have not yet been measured on the reference codebases. See [Rules](docs/RULES.md).
+- The analyser's default finding is N+1 (with repeated lookups as information). The index, plan and hazard checks are opt-in. They have been measured on seven open-source applications with seed data and scripted traffic, not on production traffic. See [Rules](docs/RULES.md).
+- Call sites in captures and reports need the `mongodb` driver 6.4 or later. On older drivers the stack ends in the driver's connection pool, and queries are reported without a call site.
+- `krepis report` shows the server's `queryShapeHash` on MongoDB 8.0 or later only; 7.0's explain does not return it.
 - Krepis works at the database layer. It does not replace validation, authentication or access control in your app.
 
 ## Documentation

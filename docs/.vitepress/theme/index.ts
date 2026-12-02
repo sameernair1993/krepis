@@ -7,7 +7,7 @@ export default {
   extends: DefaultTheme,
   Layout: () =>
     h(DefaultTheme.Layout, null, {
-      'home-hero-info-before': () => h('span', { class: 'kr-pill' }, 'Alpha · on npm'),
+      'home-hero-info-before': () => h('span', { class: 'kr-pill' }, 'v0.1 · on npm'),
       'home-hero-image': () => h(HeroCode),
     }),
 };

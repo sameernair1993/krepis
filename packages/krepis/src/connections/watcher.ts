@@ -52,6 +52,8 @@ interface Hold { at: number; ms: number; holder: string | undefined }
 
 interface AddressState {
   created: number[];
+  /** Closures other than `client.close()`, for KR-C004's replacement count. */
+  closedAll: number[];
   idleClosed: number[];
   authFailed: number[];
   timeoutClosed: number[];
@@ -171,7 +173,7 @@ export class ConnectionWatcher {
     let s = this.state.get(address);
     if (!s) {
       s = {
-        created: [], idleClosed: [], authFailed: [], timeoutClosed: [], lastNetworkEstablishFailure: -Infinity,
+        created: [], closedAll: [], idleClosed: [], authFailed: [], timeoutClosed: [], lastNetworkEstablishFailure: -Infinity,
         lastUse: new Map(), fired: new Map(),
         totals: { created: 0, closed: {}, authFailures: 0, timeoutCloses: 0, networkEstablishFailures: 0, poolCleared: 0, poolClearedAfterNetworkFailure: 0 },
         inUse: new Set(), queue: [], waits: [], holds: [], reused: [], drops: [], lastCleared: -Infinity,
@@ -193,17 +195,25 @@ export class ConnectionWatcher {
     const now = this.opts.now();
     const s = this.at(e.address);
     s.totals.created++;
-    const n = this.push(s.created, now);
+    this.push(s.created, now);
+    this.churn(e.address, s, now);
+  }
+
+  /** KR-C004: replacements are `min(created, closed)` in the window, so a pool growing or shrinking is not churn. */
+  private churn(address: string, s: AddressState, now: number): void {
     const limit = this.ratePerSec;
     if (!limit) return;
-    const perSec = n / (this.opts.windowMs / 1000);
+    const floor = now - this.opts.windowMs;
+    while (s.created.length && s.created[0]! < floor) s.created.shift();
+    while (s.closedAll.length && s.closedAll[0]! < floor) s.closedAll.shift();
+    const perSec = Math.min(s.created.length, s.closedAll.length) / (this.opts.windowMs / 1000);
     const fleet = perSec * this.opts.instances;
     if (fleet >= this.opts.churnFraction * limit) {
-      this.fire(e.address, now, {
+      this.fire(address, now, {
         rule: 'KR-C004', severity: 'warn', title: 'Connection churn near the rate limit',
-        message: `${round(perSec)} new connections per second to this node from this process; × ${this.opts.instances} instance(s) = ${round(fleet)}/s against a limit of ${limit}/s. Above the limit the server queues, then drops, connection attempts.`,
-        fix: 'Find what is opening connections (KR-C008 idle churn, KR-C010 timeouts, KR-C009 failed logins, or per-request clients) and stop it.',
-        evidence: { newConnectionsPerSec: round(perSec), instances: this.opts.instances, projectedFleetPerSec: round(fleet), rateLimitPerSec: limit },
+        message: `${round(perSec)} connections per second to this node from this process replace closed ones; × ${this.opts.instances} instance(s) = ${round(fleet)}/s against a limit of ${limit}/s. Above the limit the server queues, then drops, connection attempts.`,
+        fix: 'Find what is closing and reopening connections (KR-C008 idle churn, KR-C010 timeouts, KR-C009 failed logins, KR-C012 pool clears) and stop it.',
+        evidence: { replacementsPerSec: round(perSec), instances: this.opts.instances, projectedFleetPerSec: round(fleet), rateLimitPerSec: limit },
       });
     }
   }
@@ -385,6 +395,10 @@ export class ConnectionWatcher {
     const s = this.at(e.address);
     const reason = e.reason ?? 'unknown';
     s.totals.closed[reason] = (s.totals.closed[reason] ?? 0) + 1;
+    if (reason !== 'poolClosed') {
+      this.push(s.closedAll, now);
+      this.churn(e.address, s, now);
+    }
     const use = e.connectionId === undefined ? undefined : s.lastUse.get(e.connectionId);
     if (e.connectionId !== undefined) {
       s.lastUse.delete(e.connectionId);

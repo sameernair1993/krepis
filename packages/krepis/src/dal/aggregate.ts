@@ -4,6 +4,7 @@ import { refuseServerJs, type Doc, type Schema } from './schema.ts';
 import type { Leaf, OmitPaths, PathMap, PickPaths } from './paths.ts';
 import { INCLUDE, type IncludeTarget } from './include.ts';
 import { clientOf } from './transaction.ts';
+import { describePlan, type QueryPlan } from './plan.ts';
 
 /**
  * A typed aggregation pipeline. Stages use MongoDB's own syntax; each one is checked
@@ -539,6 +540,14 @@ export class Aggregate<D, C extends boolean = true> {
   /** The driver cursor, for streaming. Inside a transaction it joins it. */
   cursor(): AggregationCursor<D> {
     return this.#src.open(this.pipeline(), this.#src.session()) as unknown as AggregationCursor<D>;
+  }
+
+  /**
+   * The server's plan for this pipeline, without running it: whether its first stages scan the collection or sort in
+   * memory, the index that would serve them, and a sentence saying so. Runs outside any transaction.
+   */
+  async explain(): Promise<QueryPlan> {
+    return describePlan(await this.#src.open(this.pipeline(), undefined).explain('queryPlanner'));
   }
 
   #run(pipeline: Document[]): Promise<D[]> {

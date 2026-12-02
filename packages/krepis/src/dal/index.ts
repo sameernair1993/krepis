@@ -17,6 +17,8 @@ export type { AggValue, ExprType, FieldRef, GroupOut, ProjectOut } from './aggre
 export type { IncludeMap, Relation, RelationSpec, ValidateIncludes, WithIncludes } from './include.ts';
 export { TransactionEndedError, TransactionTimeoutError, TransactionsUnsupportedError } from './transaction.ts';
 export type { Transaction, TransactionOptions } from './transaction.ts';
+export { suggestIndex, summarizePlan, hasIndexableFilter, sortIsBounded } from './plan.ts';
+export type { IndexKeys, PlanSummary, QueryPlan } from './plan.ts';
 
 export interface DalOptions {
   /** Unbounded `find().toArray()`: throw (default), warn, or allow. `.all()` is always allowed. */

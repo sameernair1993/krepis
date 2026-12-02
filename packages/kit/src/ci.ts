@@ -18,12 +18,12 @@ export const BASELINE_VERSION = 1;
 const RULES_URL = 'https://sameernair1993.github.io/krepis/RULES.html';
 
 /**
- * A finding that can fail a build: N+1 (KR-P002), the plan rules, and the hazards KR-S001, KR-S002 and KR-P006.
- * Repeated lookups (KR-P012), unanchored regular expressions (KR-S003) and sensitive fields (KR-S004) are informational.
+ * A finding that can fail a build: N+1 (KR-P002), the plan rules, and the hazards KR-S001, KR-S002, KR-S003 and KR-P006.
+ * Repeated lookups (KR-P012) and sensitive fields (KR-S004) are informational.
  */
 export interface CiFinding {
   key: string;
-  rule: 'KR-P002' | PlanFinding['rule'] | 'KR-S001' | 'KR-S002' | 'KR-P006';
+  rule: 'KR-P002' | Exclude<PlanFinding['rule'], 'KR-P015'> | 'KR-S001' | 'KR-S002' | 'KR-S003' | 'KR-P006';
   /** One line: what and where. */
   title: string;
   /** Nearest application frames, if captured. */
@@ -78,6 +78,8 @@ export function ciFindings(loaded: LoadedCaptures, options: ReportOptions = {}):
   const names = { 'KR-P001': 'collection scan', 'KR-P010': 'in-memory sort', 'KR-P003': '$lookup without an index' } as const;
   for (const g of groupPlanFindings(loaded.plans)) {
     const f = g.representative;
+    // KR-P015 is informational: its counts come from one run with one set of values.
+    if (f.rule === 'KR-P015') continue;
     const key = planKey(f);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -89,7 +91,7 @@ export function ciFindings(loaded: LoadedCaptures, options: ReportOptions = {}):
       text: formatFinding(f, options),
     });
   }
-  const hazardNames = { 'KR-S001': 'operator injection signal', 'KR-S002': 'server-side JavaScript', 'KR-P006': 'unbounded read' } as const;
+  const hazardNames = { 'KR-S001': 'operator injection signal', 'KR-S002': 'server-side JavaScript', 'KR-S003': 'regular expression from input', 'KR-P006': 'unbounded read' } as const;
   for (const g of groupHazardFindings(loaded.hazards)) {
     const f = g.representative;
     if (!FAILING_HAZARDS.has(f.rule)) continue;
@@ -97,7 +99,7 @@ export function ciFindings(loaded: LoadedCaptures, options: ReportOptions = {}):
     const key = hazardKey(f);
     if (seen.has(key)) continue;
     seen.add(key);
-    const detail = f.rule === 'KR-S001' ? ` on ${f.fields.join(', ')}` : f.rule === 'KR-S002' ? ` (${f.operators.join(', ')})` : '';
+    const detail = f.rule === 'KR-S001' || f.rule === 'KR-S003' ? ` on ${f.fields.join(', ')}` : f.rule === 'KR-S002' ? ` (${f.operators.join(', ')})` : '';
     out.push({
       key,
       rule,
@@ -170,7 +172,8 @@ const RULE_INFO: Record<CiFinding['rule'], { name: string; description: string; 
   'KR-P003': { name: 'UnindexedLookup', description: 'A $lookup whose joined field has no index.', anchor: 'plan-evidence' },
   'KR-S001': { name: 'OperatorInjection', description: 'One call site sent a field both as a value and as an operator object: the signature of operator injection.', anchor: 'security-s' },
   'KR-S002': { name: 'ServerSideJavaScript', description: 'A query runs JavaScript on the server ($where, $function, $accumulator, mapReduce).', anchor: 'security-s' },
-  'KR-P006': { name: 'UnboundedRead', description: 'A find without a limit returned more documents than the threshold.', anchor: 'queries-p' },
+  'KR-S003': { name: 'RegexFromInput', description: 'A regular expression contains, unescaped, a string the client sent.', anchor: 'security-s' },
+  'KR-P006': { name: 'UnboundedRead', description: 'A find without a limit, or an aggregate without $limit, $count or $sample, returned more documents than the threshold.', anchor: 'queries-p' },
 };
 
 /**

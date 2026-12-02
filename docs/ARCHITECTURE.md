@@ -79,10 +79,13 @@ A fingerprint identifies a query **shape** independent of its values.
 ## Capture format
 
 - NDJSON, with a versioned header line per segment (`{"krepis_capture": 1, "krepis": <version>, "node", "pid", "startedAt"}`). Files are `krepis-<timestamp>-<pid>-<n>.ndjson`.
-- Then three line types:
+- Then these line types:
   - `{"t":"shape","fp","ns","op","shape"}`: the dictionary, once per fingerprint per segment, so every segment is readable on its own.
-  - `{"t":"ctx","at","label","ms","cmds":[[fp, count, served, failed, sumMs, maxMs, returned]]}`: one per unit of work, its commands aggregated by fingerprint.
+  - `{"t":"ctx","at","label","ms","cmds":[[fp, count, served, failed, sumMs, maxMs, returned, moreMs]]}`: one per unit of work, its commands aggregated by fingerprint. `moreMs` is the time of the `getMore`s that continued them (absent in older captures).
+  - `{"t":"site","fp","site"}`: a resolved call site, up to 3 distinct per fingerprint per writer, written with the unit of work that first showed it.
+  - `{"t":"plan","at","fp","plan","qsh"?,"exec"?}`: the winning plan's stage and index names for an explained shape, the server's `queryShapeHash` when it gives one, and with `executionStats` the documents returned and keys and documents examined.
   - `{"t":"finding","at",...}`: findings computed in process, written finished. Plan and hazard findings are written on their own line as they are found, not with a unit of work.
+- New line types and row elements are added within version 1; readers ignore what they do not know.
 - Written off the request path: a unit of work's lines are buffered when it ends and appended synchronously once a second by an unref'd timer, and on `detach()` and process exit. The buffer is bounded (overflow drops whole units of work, counted); write failures are counted, never thrown.
 - Segments rotate by size (default 16 MB). When a segment opens, `krepis-*.ndjson` files in the directory older than the retention setting (default 7 days) are deleted; other files are never touched.
 - Pool events are not captured; connection behaviour is covered by `@sameernair/krepis/connections`.

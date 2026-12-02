@@ -158,6 +158,7 @@ const n = await Orders.count({ status: 'pending' });
 ```
 
 - **Bounded reads:** with `unboundedReads: 'error'` (the default), `toArray()` on a `find` without `limit` throws `KrepisUnboundedReadError`; `'warn'` emits a process warning instead. `.all()` reads everything on purpose, and `.cursor()` streams large results.
+- **Plans:** `await query.explain()` (on a `find` or an `aggregate`) returns a `QueryPlan`: the winning plan's `stages` and `indexes`, `collectionScan`, `inMemorySort`, `suggestedIndex` when either is true, and `text`, one sentence such as "Scans the whole collection; an index { status: 1, n: -1 } would serve this filter." It runs `explain` at `queryPlanner` verbosity, so nothing executes, and outside any transaction. `suggestIndex(commandName, command)` and `summarizePlan(explainReply)` are exported for use with the raw driver.
 - **Writes:** `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndDelete` and `bulkWrite`, with typed update operators. An operator with nothing it can name rejects every key, so `$push` on a schema without arrays does not compile.
 - **Update pipelines** are opt-in: `updateOne(f, op.pipeline([{ $set: { total: { $multiply: ['$price', '$qty'] } } }]))`. The same works in `updateMany`, `findOneAndUpdate` and `bulkWrite`; compat takes Mongoose's `updatePipeline: true`.
   - **Allowed stages:** `$set`, `$addFields` and `$unset`, on paths of the schema. An unknown path throws `TypeError`.
@@ -290,6 +291,9 @@ krepis analyze .krepis --json        # for scripts; --rtt 1,20,50 to project cos
 krepis analyze --format markdown     # or sarif; --output file writes it there
 krepis analyze --update-baseline     # record today's findings in krepis-baseline.json
 krepis analyze --baseline krepis-baseline.json --fail   # fail only on findings not in the baseline
+krepis indexes plan                  # createIndex calls for the plan findings in the captures; --json for scripts
+krepis report                        # query shapes ranked by total wait time, with plans, call sites and findings; --top n
+krepis report --html --out q.html    # one self-contained HTML file (default krepis-report.html)
 ```
 
 Each finding is grouped with the same pattern from other requests (same query shape, parent and call site), so the report says how many units of work and which routes hit it.
@@ -313,12 +317,15 @@ Opt-in rules ([Rules](RULES.md)):
 
 ```ts
 observe(client, { explain: true, onPlanFinding: (f) => console.warn(formatFinding(f)) });   // KR-P001, P010, P003
+observe(client, { explain: { executionStats: true } });   // adds KR-P015: runs each read shape once more to count what it examines
 observe(client, { hazards: true, onHazard: (f) => console.warn(formatFinding(f)) });       // KR-S001–S004, KR-P006 (S001, S002 run by default)
 observe(client, { hazards: { sensitiveFields: /passw|secret|token|ssn/i, unboundedReadThreshold: 5000 } });
+observe(client, { advice: true, onAdvice: (f) => console.info(formatAdviceFinding(f)) });  // KR-P007–P009, P011, P013, P014
+observe(client, { advice: { skipThreshold: 1000, largeDocumentBytes: 16384, minWrites: 3 } });
 await observer.settled();   // explains still running, then buffered capture lines
 ```
 
-Findings are also kept on `observer.planFindings` and `observer.hazardFindings`; `observer.explainStats` counts explains sent and refused. `KREPIS_EXPLAIN=1` and `KREPIS_HAZARDS=1` turn them on without code changes. KR-S001 and KR-S002 run without `hazards: true`; `hazards: false` or `KREPIS_HAZARDS=0` turns them off.
+`planIndexes(planFindings)` groups plan findings into one suggested index per collection, as `krepis indexes plan` prints them (`formatIndexPlan` renders the text). Findings are also kept on `observer.planFindings`, `observer.hazardFindings` and `observer.adviceFindings`; `observer.explainStats` counts explains sent and refused. `KREPIS_EXPLAIN=1`, `KREPIS_HAZARDS=1` and `KREPIS_ADVICE=1` turn them on without code changes (`KREPIS_EXPLAIN=executionStats` for the object form above). KR-S001 and KR-S002 run without `hazards: true`; `hazards: false` or `KREPIS_HAZARDS=0` turns them off. `groupAdviceFindings(loadCaptures(files).advice)` groups captured advice as `krepis analyze` prints it.
 
 `observer.holders()` names the queries holding connections for the connection watcher's KR-C006: `watchConnections(client, { holders: observer.holders() })` (see Connections → Checkout waits). Only commands inside a unit of work are named. Give it to one watcher.
 

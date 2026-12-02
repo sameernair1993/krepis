@@ -1,4 +1,4 @@
-import type { Finding, HazardFinding, IndexKeys, NPlusOneFinding, PlanFinding, RepeatEvidence, RepeatedLookupFinding } from './types.ts';
+import type { AdviceFinding, Finding, HazardFinding, IndexKeys, NPlusOneFinding, PlanFinding, RepeatEvidence, RepeatedLookupFinding } from './types.ts';
 
 export interface ReportOptions {
   /**
@@ -15,7 +15,7 @@ function ms(n: number): string {
   return n >= 100 ? `${Math.round(n)} ms` : `${n.toFixed(1)} ms`;
 }
 
-function shortShape(shape: string): string {
+export function shortShape(shape: string): string {
   try {
     const parsed = JSON.parse(shape) as { filter?: unknown };
     return JSON.stringify(parsed.filter ?? parsed);
@@ -101,11 +101,83 @@ export function formatRepeatedLookup(f: RepeatedLookupFinding, options: ReportOp
   return lines.join('\n');
 }
 
-export function formatFinding(f: Finding | PlanFinding | HazardFinding, options: ReportOptions = {}): string {
+export function formatFinding(f: Finding | PlanFinding | HazardFinding | AdviceFinding, options: ReportOptions = {}): string {
   if (f.rule === 'KR-P002') return formatNPlusOne(f, options);
   if (f.rule === 'KR-P012') return formatRepeatedLookup(f, options);
-  if (f.rule === 'KR-P001' || f.rule === 'KR-P010' || f.rule === 'KR-P003') return formatPlanFinding(f as PlanFinding);
+  if (f.rule === 'KR-P001' || f.rule === 'KR-P010' || f.rule === 'KR-P003' || f.rule === 'KR-P015') return formatPlanFinding(f as PlanFinding);
+  if (ADVICE_RULES.has(f.rule)) return formatAdviceFinding(f as AdviceFinding);
   return formatHazardFinding(f as HazardFinding);
+}
+
+const ADVICE_RULES = new Set<string>(['KR-P007', 'KR-P008', 'KR-P009', 'KR-P011', 'KR-P013', 'KR-P014']);
+
+function kib(bytes: number): string {
+  return bytes >= 10 * 1024 ? `${Math.round(bytes / 1024)} KiB` : `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
+export function formatAdviceFinding(f: AdviceFinding): string {
+  const what = `${f.command} ${f.namespace} ${shortShape(f.shape)}`;
+  const lines: string[] = [];
+  const head = (title: string) => lines.push(`${f.rule} ${title}  [info]  in ${f.context}`);
+  const sites = (list: string[]) => { for (const site of list.slice(0, 3)) lines.push(`  at ${site}`); };
+  const saving = f.savingMs !== undefined ? ` About ${ms(f.savingMs)} less here per unit of work, and one round trip less for each command saved.` : '';
+  switch (f.rule) {
+    case 'KR-P007':
+      head('writes in a loop');
+      lines.push(`  ${f.commands} × ${what}, one document each, ${f.execution}, ${ms(f.ms)} in all.`);
+      sites(f.callSites);
+      lines.push(`  Each is a round trip.${saving}`);
+      lines.push('');
+      lines.push(f.command === 'insert'
+        ? '  Fix: collect the documents and write them with one insertMany (Mongoose: Model.insertMany).'
+        : '  Fix: collect the operations and send them with one bulkWrite (Mongoose: Model.bulkWrite), or one update with a filter that matches them all.');
+      break;
+    case 'KR-P008': {
+      const w = f.others?.[0];
+      head('read, then write the same document');
+      lines.push(`  ${what} returned one document, then ${w ? `${w.command} ${w.namespace} ${shortShape(w.shape)}` : 'a write'} wrote to it by _id.`);
+      sites(f.callSites);
+      if (w?.callSite) lines.push(`  write at ${w.callSite}`);
+      lines.push(`  Two round trips, and another request can change the document between them; that change is then lost.${saving}`);
+      lines.push('');
+      lines.push('  Fix: write it with update operators ($set, $inc, $push) in one updateOne, with any condition the code checks in the filter;');
+      lines.push('  findOneAndUpdate returns the document too. Mongoose: Model.updateOne or findByIdAndUpdate instead of findById + save.');
+      break;
+    }
+    case 'KR-P009':
+      head('waterfall');
+      lines.push(`  ${f.commands} reads ran one after another, ${ms(f.ms)} in all, and none selects on a value an earlier one returned:`);
+      lines.push(`    ${what}${f.callSites[0] ? `  at ${f.callSites[0]}` : ''}`);
+      for (const o of f.others ?? []) lines.push(`    ${o.command} ${o.namespace} ${shortShape(o.shape)}${o.callSite ? `  at ${o.callSite}` : ''}`);
+      lines.push(`  Run together they would take about as long as the slowest.${saving}`);
+      lines.push('');
+      lines.push('  Fix: if no check on an earlier result decides whether a later read runs, start them together (Promise.all).');
+      break;
+    case 'KR-P011':
+      head('deep skip');
+      lines.push(`  ${what} skips ${f.skip?.toLocaleString('en-US')} documents. The server reads every skipped document, so each page is slower than the last.`);
+      sites(f.callSites);
+      lines.push('');
+      lines.push('  Fix: page by a range on the sort key: remember the last value seen and ask for { key: { $gt: last } } with the same sort and limit.');
+      break;
+    case 'KR-P013':
+      head('count of a whole collection');
+      lines.push(`  ${what} counts every document (countDocuments({})): the server reads them all.`);
+      sites(f.callSites);
+      lines.push('');
+      lines.push('  Fix: estimatedDocumentCount() reads the count from collection metadata. Keep countDocuments where the count must be exact');
+      lines.push('  inside a transaction, or after an unclean shutdown on a server that has not rechecked its counts.');
+      break;
+    case 'KR-P014':
+      head('large documents without a projection');
+      lines.push(`  ${what} returned ${f.returned} document(s) averaging ${kib(f.bytesPerDocument ?? 0)}, with no projection.`);
+      sites(f.callSites);
+      lines.push('  Every field is read, sent and decoded, whether the code uses it or not. Krepis cannot see which fields it uses.');
+      lines.push('');
+      lines.push('  Fix: project the fields the code reads ({ projection: { title: 1, ... } }; Mongoose: .select()).');
+      break;
+  }
+  return lines.join('\n');
 }
 
 const code = (names: string[]) => names.map((n) => `\`${n}\``).join(', ');
@@ -140,12 +212,12 @@ export function formatHazardFinding(f: HazardFinding): string {
       lines.push('  Fix: express it with query operators or $expr, or an aggregation pipeline.');
       break;
     case 'KR-S003':
-      head('unanchored regular expression');
-      lines.push(`  ${what} matches ${code(f.fields)} with a pattern that does not start with ^, so the server tests it against every index key or document.`);
+      head('regular expression from input');
+      lines.push(`  ${what} matches ${code(f.fields)} with a pattern that contains, unescaped, a string the client sent in the request's ${f.input ?? 'input'}.`);
       sites();
-      lines.push('  If the pattern is built from input, escape it and bound its length: special characters are otherwise interpreted, and a crafted pattern can run for a long time.');
+      lines.push('  Its special characters are interpreted: .* matches anything, and a pattern such as (a|aa)+ can run for a long time on the server.');
       lines.push('');
-      lines.push('  Fix: anchor it (^prefix) when a prefix match is meant; for search, use a text index or Atlas Search.');
+      lines.push("  Fix: escape the input before building the pattern (value.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')) and bound its length; for search, use a text index or Atlas Search.");
       break;
     case 'KR-S004':
       head('sensitive field returned');
@@ -156,7 +228,7 @@ export function formatHazardFinding(f: HazardFinding): string {
       break;
     case 'KR-P006':
       head('unbounded read');
-      lines.push(`  ${what} has no limit and returned ${f.returned} documents in one unit of work. Its cost grows with the collection: memory, time and transfer.`);
+      lines.push(`  ${what} has no limit${f.command === 'aggregate' ? ' ($limit, $count or $sample)' : ''} and returned ${f.returned} documents in one unit of work. Its cost grows with the collection: memory, time and transfer.`);
       sites();
       lines.push('');
       lines.push('  Fix: page it (a limit with a range on an indexed field, such as _id greater than the last one seen), or iterate the cursor if every document is needed.');
@@ -179,6 +251,11 @@ export function formatPlanFinding(f: PlanFinding): string {
   } else if (f.rule === 'KR-P010') {
     lines.push(`KR-P010 in-memory sort  in ${f.context}`);
     lines.push(`  ${what} is sorted in memory: no index provides this order, so every matching document is read and sorted before the first is returned.`);
+  } else if (f.rule === 'KR-P015') {
+    const s = f.selectivity ?? { returned: 0, examined: 0 };
+    lines.push(`KR-P015 index that narrows little  [info]  in ${f.context}`);
+    lines.push(`  ${what} examined ${s.examined.toLocaleString('en-US')} documents or index keys to return ${s.returned.toLocaleString('en-US')} (explain with executionStats, run once with the values first seen).`);
+    lines.push('  The index it uses matches only some of the filter\'s fields; the rest are checked document by document.');
   } else {
     lines.push(`KR-P003 $lookup without an index  in ${f.context}`);
     lines.push(`  ${what} joins ${f.lookup?.from} on ${f.lookup?.foreignField}, and ${f.lookup?.from} has no index that starts with ${f.lookup?.foreignField}.`);
