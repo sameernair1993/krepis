@@ -9,11 +9,12 @@ import { detectNPlusOne, type NPlusOneOptions } from './rules/nPlusOne.ts';
 import { gateMonitoring, type GateMode } from './gate.ts';
 import { readReply, type ReplyFacts } from './reply.ts';
 import { emptyStats, Optimizer, PREFETCH_COMMENT, resolveOptimize, type AutoBatchOptions, type OptimizeSetting, type OptimizeStats, type ResolvedOptimize } from './optimize.ts';
-import type { CommandRecord, Finding, HazardFinding, PlanFinding } from './types.ts';
+import type { AdviceFinding, CommandRecord, Finding, HazardFinding, PlanFinding } from './types.ts';
 import { apolloPlugin, type ApolloPlugin, type ApolloPluginOptions } from './apollo.ts';
 import { Measurement, type QueryCount } from './budget.ts';
 import { PlanInspector, type ExplainStats } from './plan.ts';
 import { HazardInspector, type HazardOptions } from './rules/hazards.ts';
+import { adviceAtOpen, detectAdvice, type AdviceOptions } from './rules/advice.ts';
 import { fastifyPlugin, honoMiddleware, koaMiddleware, maskedPath, WILDCARD_ROUTE, type FastifyPlugin } from './frameworks.ts';
 
 export interface ObserveOptions {
@@ -56,8 +57,12 @@ export interface ObserveOptions {
    * Explain each query shape the first time it is seen, and report collection scans (KR-P001), in-memory sorts
    * (KR-P010) and `$lookup` without an index (KR-P003), with the index that would fix each. For tests and CI: it sends
    * one extra command per shape to the server. Default off; `KREPIS_EXPLAIN=1` turns it on without code changes.
+   *
+   * `{ executionStats: true }` (or `KREPIS_EXPLAIN=executionStats`) explains a `find` or find-shaped `aggregate` with
+   * `executionStats`, which runs the read again once, and adds KR-P015: an index scan that examined at least 10 times
+   * what it returned.
    */
-  explain?: boolean;
+  explain?: boolean | { executionStats?: boolean };
   /**
    * Hazard rules: operator injection (KR-S001), server-side JavaScript (KR-S002), unanchored regular expressions
    * (KR-S003), sensitive fields returned (KR-S004) and unbounded reads (KR-P006). Each inspects a query shape once, or a
@@ -67,6 +72,15 @@ export interface ObserveOptions {
   hazards?: boolean | HazardOptions;
   /** Called with each hazard finding. */
   onHazard?: (finding: HazardFinding) => void;
+  /**
+   * Query advice, from each unit of work when it ends: writes in a loop (KR-P007), a read then a write of the same
+   * document (KR-P008), independent reads run one after another (KR-P009), deep skip (KR-P011), a count of a whole
+   * collection (KR-P013) and large documents read without a projection (KR-P014). Default off; `true` (or options, or
+   * `KREPIS_ADVICE=1`) turns it on.
+   */
+  advice?: boolean | Partial<AdviceOptions>;
+  /** Called with each advice finding. */
+  onAdvice?: (finding: AdviceFinding) => void;
 }
 
 /**
@@ -117,12 +131,14 @@ export class Observer {
   readonly planFindings: PlanFinding[] = [];
   /** Hazard findings: KR-S001 to KR-S004 and KR-P006 (see `ObserveOptions.hazards`). */
   readonly hazardFindings: HazardFinding[] = [];
+  /** Advice findings: KR-P007 to KR-P014 (see `ObserveOptions.advice`). */
+  readonly adviceFindings: AdviceFinding[] = [];
   readonly client: MongoClient;
   /** Errors raised inside Krepis's own handlers. They are counted, never thrown into the application. */
   internalErrors = 0;
   /** Stack traces captured so far (the costliest per-command step; see bench/overhead.ts). */
   callSitesCaptured = 0;
-  private readonly options: Required<Omit<ObserveOptions, 'onFinding' | 'onPlanFinding' | 'onHazard' | 'nPlusOne' | 'autoBatch' | 'optimize' | 'capture' | 'explain' | 'hazards'>> & Pick<ObserveOptions, 'onFinding' | 'onPlanFinding' | 'onHazard' | 'nPlusOne'>;
+  private readonly options: Required<Omit<ObserveOptions, 'onFinding' | 'onPlanFinding' | 'onHazard' | 'onAdvice' | 'nPlusOne' | 'autoBatch' | 'optimize' | 'capture' | 'explain' | 'hazards' | 'advice'>> & Pick<ObserveOptions, 'onFinding' | 'onPlanFinding' | 'onHazard' | 'onAdvice' | 'nPlusOne'>;
   private readonly optimize: ResolvedOptimize | undefined;
   /** Totals across all contexts for the optimisations in `optimize`. */
   readonly optimizeStats: OptimizeStats = emptyStats();
@@ -134,6 +150,7 @@ export class Observer {
   private readonly measurements = new Set<Measurement>();
   private readonly plans: PlanInspector | undefined;
   private readonly hazards: HazardInspector | undefined;
+  private readonly advice: Partial<AdviceOptions> | undefined;
   /**
    * @internal Set on promise-style drivers: the gate hands this observer's in-context commands to it, and it records
    * them from the command and the reply instead of from monitoring events.
@@ -154,6 +171,7 @@ export class Observer {
       onFinding: options.onFinding,
       onPlanFinding: options.onPlanFinding,
       onHazard: options.onHazard,
+      onAdvice: options.onAdvice,
       nPlusOne: options.nPlusOne,
     };
     // Optimisations live in the gated driver hook; without it there is nowhere to answer a command from.
@@ -165,11 +183,25 @@ export class Observer {
     if (!enabled) return;
     const capture = resolveCapture(options.capture);
     this.capture = capture ? new CaptureWriter(capture) : undefined;
-    const explain = options.explain ?? ['1', 'true'].includes(process.env.KREPIS_EXPLAIN ?? '');
-    if (explain) this.plans = new PlanInspector(client as never, (f) => this.report(f));
+    const envExplain = process.env.KREPIS_EXPLAIN ?? '';
+    const explain = options.explain ?? (envExplain === 'executionStats' ? { executionStats: true } : ['1', 'true'].includes(envExplain));
+    if (explain) {
+      this.plans = new PlanInspector(client as never, (f) => this.report(f), {
+        executionStats: typeof explain === 'object' && explain.executionStats === true,
+        onPlan: (p) => {
+          try {
+            this.capture?.recordPlan(p);
+          } catch {
+            this.internalErrors++;
+          }
+        },
+      });
+    }
     const env = process.env.KREPIS_HAZARDS ?? '';
     const hazards = options.hazards ?? (['1', 'true'].includes(env) ? true : ['0', 'false'].includes(env) ? false : undefined);
     if (hazards !== false) this.hazards = new HazardInspector(typeof hazards === 'object' ? hazards : {}, (f) => this.report(f), hazards !== undefined);
+    const advice = options.advice ?? ['1', 'true'].includes(process.env.KREPIS_ADVICE ?? '');
+    if (advice !== false) this.advice = typeof advice === 'object' ? advice : {};
     if (gated === 'promise') {
       this.record = (args, run, conn) => this.recordCommand(args, run, conn);
       return;
@@ -501,6 +533,13 @@ export class Observer {
         this.internalErrors++;
       }
     }
+    if (this.advice) {
+      try {
+        adviceAtOpen(record, commandName, command);
+      } catch {
+        this.internalErrors++;
+      }
+    }
     return { ctx, record };
   }
 
@@ -532,8 +571,10 @@ export class Observer {
     if (record.commandName === 'getMore' && record.cursorId) {
       // Fold the batch into the command that opened the cursor; a getMore is not a separate query.
       const origin = this.cursors.get(record.cursorId);
+      if (origin) origin.moreMs = (origin.moreMs ?? 0) + durationMs;
       if (origin && batch !== undefined) {
         origin.returned = (origin.returned ?? 0) + batch;
+        if (this.advice && reply.bytes !== undefined) origin.bytes = (origin.bytes ?? 0) + reply.bytes;
         this.retain(ctx, origin, batch, reply.docs);
         origin.endedAt = record.endedAt;
       }
@@ -543,6 +584,7 @@ export class Observer {
 
     if (batch !== undefined) {
       record.returned = batch;
+      if (this.advice && reply.bytes !== undefined) record.bytes = reply.bytes;
       this.retain(ctx, record, batch, reply.docs);
       if (openCursor) this.cursors.set(openCursor, record);
       if (this.hazards) {
@@ -616,8 +658,20 @@ export class Observer {
       this.internalErrors++;
     }
     ctx.inputs = undefined;
+    let advice: AdviceFinding[] = [];
+    if (this.advice) {
+      try {
+        advice = detectAdvice(ctx, this.advice);
+        for (const f of advice) {
+          this.adviceFindings.push(f);
+          this.options.onAdvice?.(f);
+        }
+      } catch {
+        this.internalErrors++;
+      }
+    }
     try {
-      this.capture?.record(ctx, findings);
+      this.capture?.record(ctx, advice.length > 0 ? [...findings, ...advice] : findings);
     } catch {
       this.internalErrors++;
     }
@@ -625,6 +679,7 @@ export class Observer {
       c.docs = undefined;
       c.lazyDocs = undefined;
       c.point = undefined;
+      c.values = undefined;
     }
     ctx.commands.length = 0;
     ctx.sitesCaptured.clear();
@@ -632,7 +687,7 @@ export class Observer {
   }
 }
 
-const PLAN_RULES = new Set(['KR-P001', 'KR-P010', 'KR-P003']);
+const PLAN_RULES = new Set(['KR-P001', 'KR-P010', 'KR-P003', 'KR-P015']);
 const isPlanFinding = (f: PlanFinding | HazardFinding): f is PlanFinding => PLAN_RULES.has(f.rule);
 
 export function observe(client: MongoClient, options?: ObserveOptions): Observer {

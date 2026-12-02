@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { ScenarioName } from './drill/index.ts';
-import { analysisJson, captureFiles, formatAnalysis, groupFindings, loadCaptures } from './analyze.ts';
+import { analysisJson, captureFiles, formatAnalysis, formatIndexPlan, groupFindings, loadCaptures, planIndexes } from './analyze.ts';
 import { ciFindings, compareBaseline, formatMarkdown, formatSarif, readBaseline, writeBaseline, type BaselineEntry } from './ci.ts';
+import { buildQueryReport, formatQueryReportHtml, formatQueryReportMarkdown } from './queryReport.ts';
 
 const HELP = `krepis — query analysis for MongoDB on Node.js
 
@@ -21,8 +22,16 @@ Usage:
       --update-baseline  write the current findings to the baseline file
                          (--baseline, default krepis-baseline.json) and exit 0
       --fail    exit with status 1 if any N+1 pattern, index finding, operator injection signal,
-                server-side JavaScript or unbounded read is found (for test suites and CI);
-                KR-P012, KR-S003 and KR-S004 are informational and never fail
+                server-side JavaScript, regex from input or unbounded read is found (for test
+                suites and CI); KR-P012 and KR-S004 are informational and never fail
+  krepis indexes plan [paths...] [--json]
+      List the indexes that index findings suggest, one createIndex per collection and key
+      pattern; an index that is a prefix of another suggestion is folded into it.
+  krepis report [paths...] [--html] [--out file] [--top 20]
+      Rank every captured query shape by the time the application waited on it, with its
+      plan, call sites, routes and the findings on it, each with an estimated saving where
+      a rule measures one. Markdown on stdout; --html writes one self-contained HTML file
+      (to --out, default krepis-report.html).
   krepis init
       Create .krepis/ and add it to .gitignore.
   krepis drill [config] [--scenario a,b] [--json] [--keep] [--image ref] [--dump-dir dir]
@@ -43,7 +52,7 @@ interface Parsed { positional: string[]; flags: Map<string, string | true> }
 function parse(argv: string[]): Parsed {
   const positional: string[] = [];
   const flags = new Map<string, string | true>();
-  const valued = new Set(['--rtt', '--pool', '--scenario', '--image', '--dump-dir', '--format', '--output', '--baseline']);
+  const valued = new Set(['--rtt', '--pool', '--scenario', '--image', '--dump-dir', '--format', '--output', '--baseline', '--out', '--top']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith('--')) {
@@ -143,6 +152,34 @@ function analyze(args: Parsed): number {
   return args.flags.has('--fail') && fresh.length > 0 ? 1 : 0;
 }
 
+function indexes(args: Parsed): number {
+  const [sub, ...paths] = args.positional;
+  if (sub !== 'plan') fail('usage: krepis indexes plan [paths...] [--json]');
+  for (const f of args.flags.keys()) if (f !== '--json') fail(`unknown option ${f}`);
+  const entries = planIndexes(loadCaptures(captureFiles(paths.length > 0 ? paths : ['.krepis'])).plans);
+  process.stdout.write((args.flags.has('--json') ? JSON.stringify(entries, null, 2) : formatIndexPlan(entries)) + '\n');
+  return 0;
+}
+
+function report(args: Parsed): number {
+  const known = new Set(['--html', '--out', '--top']);
+  for (const f of args.flags.keys()) if (!known.has(f)) fail(`unknown option ${f}`);
+  const top = numbers(args.flags.get('--top'), '--top')?.[0];
+  if (top !== undefined && (!Number.isInteger(top) || top < 1)) fail('--top: expected a whole number of at least 1');
+  const html = args.flags.has('--html');
+  const out = stringFlag(args, '--out') ?? (html ? 'krepis-report.html' : undefined);
+  const paths = args.positional.length > 0 ? args.positional : ['.krepis'];
+  const built = buildQueryReport(loadCaptures(captureFiles(paths)), { top });
+  const text = html ? formatQueryReportHtml(built) : formatQueryReportMarkdown(built);
+  if (out !== undefined) {
+    writeFileSync(out, text + '\n');
+    process.stdout.write(`Wrote ${out}: ${built.top.length} of ${built.shapes} query shapes.\n`);
+  } else {
+    process.stdout.write(text + '\n');
+  }
+  return 0;
+}
+
 function init(): number {
   mkdirSync('.krepis', { recursive: true });
   const entry = '.krepis/';
@@ -226,6 +263,12 @@ switch (wantsHelp ? 'help' : command) {
     break;
   case 'init':
     process.exitCode = init();
+    break;
+  case 'indexes':
+    process.exitCode = indexes(args);
+    break;
+  case 'report':
+    process.exitCode = report(args);
     break;
   case 'drill':
     process.exitCode = await drill(args);

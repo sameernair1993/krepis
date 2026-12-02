@@ -66,8 +66,10 @@ test('C1 one N+1 unit of work: a header, one shape line per fingerprint, one ctx
   const counts = (ctx[0]!.cmds as unknown[][]).map((r) => r[1]).sort((a, b) => Number(a) - Number(b));
   assert.deepEqual(counts, [1, 10]);
   assert.equal(ls.filter((l) => l.t === 'finding').length, 1);
-  assert.equal(ls.length, 5);
-  assert.deepEqual({ ...obs.captureStats, bytes: 0 }, { contexts: 1, lines: 5, bytes: 0, segments: 1, dropped: 0, errors: 0 });
+  // One call site per shape: the lookup loop's three resolutions all name the same line.
+  assert.equal(ls.filter((l) => l.t === 'site').length, 2);
+  assert.equal(ls.length, 7);
+  assert.deepEqual({ ...obs.captureStats, bytes: 0 }, { contexts: 1, lines: 7, bytes: 0, segments: 1, dropped: 0, errors: 0 });
 });
 
 test('C2 privacy: no seeded value reaches a capture', async () => {

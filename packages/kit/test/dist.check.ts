@@ -93,5 +93,6 @@ test('emitted JavaScript carries no doc comments; declarations keep them', () =>
 
 test('dist stays inside its size budget', () => {
   const bytes = walk(DIST).reduce((n, f) => n + statSync(f).size, 0);
-  assert.ok(bytes <= 285_000, `dist is ${bytes} bytes`);
+  // Raised by ADR-064 (query advice) and ADR-065 (krepis report, KR-P015, plan and site lines).
+  assert.ok(bytes <= 340_000, `dist is ${bytes} bytes`);
 });

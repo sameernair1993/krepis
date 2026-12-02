@@ -65,6 +65,7 @@ features:
     <ul>
       <li>Express middleware and an Apollo Server plugin</li>
       <li><code>krepis analyze</code>, with <code>--fail</code> for CI</li>
+      <li><code>krepis report</code> to rank query shapes by the time spent waiting on them</li>
       <li><code>krepis drill</code> to rehearse connection incidents</li>
     </ul>
     <a class="kr-more" href="GUIDE.html#the-analyser">Analyser guide →</a>
@@ -117,6 +118,7 @@ npx krepis init            # adds .krepis/ to .gitignore
 npm test                   # run your app or tests with capture on
 npx krepis analyze         # N+1 patterns, with call sites and a suggested fix
 npx krepis analyze --fail  # exit 1 when one is found, for CI
+npx krepis report --html   # query shapes ranked by total time
 ```
 
 :::
@@ -132,15 +134,15 @@ npx krepis analyze --fail  # exit 1 when one is found, for CI
 <div class="kr-status">
   <div class="kr-card is-done">
     <h3>Built and tested</h3>
-    <p>The data layer, <code>@sameernair/krepis/connections</code>, and the analyser, CLI and drills. Tested against drivers 4.17 to 7 and Mongoose 6 to 9. Published to npm as alpha releases: see <a href="GUIDE.html#install">Install</a>.</p>
+    <p>The data layer, <code>@sameernair/krepis/connections</code>, and the analyser, CLI and drills. Tested against drivers 4.17 to 7, Mongoose 6 to 9, and MongoDB 7.0 to 9.0. Version 0.1 is on npm: see <a href="GUIDE.html#install">Install</a>.</p>
   </div>
   <div class="kr-card is-next">
     <h3>Not yet</h3>
-    <p>Used in production. APIs may change before v0.1.</p>
+    <p>Used in production. While the version is 0.x, a minor release may change APIs; a patch release will not.</p>
   </div>
   <div class="kr-card is-design">
     <h3>Scope</h3>
-    <p>Krepis works at the database layer. It does not replace validation, authentication or access control in your app. The analyser's default finding is N+1; index and hazard checks are opt-in. See <a href="RULES.html">Rules</a>.</p>
+    <p>Krepis works at the database layer. It does not replace validation, authentication or access control in your app. The analyser's default finding is N+1; index, plan and hazard checks are opt-in, measured on seven open-source applications but not yet on production traffic. See <a href="RULES.html">Rules</a>.</p>
   </div>
 </div>
 

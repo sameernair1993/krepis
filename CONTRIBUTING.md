@@ -1,6 +1,6 @@
 # Contributing
 
-> Krepis is in alpha: built, tested and published to npm, not yet used in production.
+> Krepis is at 0.1: built, tested and published to npm, not yet used in production.
 
 ## Prerequisites
 

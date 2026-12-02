@@ -111,6 +111,13 @@ const n = await Users.count({ plan: 'pro' });
 
 A `find().toArray()` with no `.limit()` throws `KrepisUnboundedReadError`. Use `.all()` when reading everything is intended, or set `createDal(client, { unboundedReads: 'warn' })`.
 
+To see how the server would run a query, without running it:
+
+```ts
+const plan = await Users.find({ plan: 'pro' }).sort({ createdAt: -1 }).limit(20).explain();
+console.log(plan.text);   // "Scans the whole collection; an index { plan: 1, createdAt: -1 } would serve this filter. ..."
+```
+
 ### Write
 
 ```ts
@@ -330,10 +337,32 @@ const observer = observe(client, { capture: true, explain: true, hazards: true }
 await observer.settled();   // wait for the last explains before the process exits
 ```
 
-- `explain: true` (or `KREPIS_EXPLAIN=1`) sends `explain` once per query shape and reports collection scans, in-memory sorts and unindexed `$lookup`s, each with a suggested index.
-- Operator injection signals (a call site that receives operator objects where it otherwise receives values) and server-side JavaScript are reported by default. `hazards: true` (or `KREPIS_HAZARDS=1`) adds unanchored regular expressions, sensitive-looking fields in results, and large reads without a limit; `hazards: false` (or `KREPIS_HAZARDS=0`) turns all of them off.
+- `explain: true` (or `KREPIS_EXPLAIN=1`) sends `explain` once per query shape and reports collection scans, in-memory sorts and unindexed `$lookup`s, each with a suggested index. `npx krepis indexes plan` turns the captured findings into one `createIndex` call per index; check each against the collection's existing indexes and write volume before creating it.
+- `explain: { executionStats: true }` (or `KREPIS_EXPLAIN=executionStats`) also reports reads whose index narrows little: they examine at least 10 times the documents they return (KR-P015, information). It **runs each read shape a second time** to count what it examines, so use it against test data, not production.
+- Operator injection signals (a call site that receives operator objects where it otherwise receives values) and server-side JavaScript are reported by default. `hazards: true` (or `KREPIS_HAZARDS=1`) adds regular expressions that contain a string the client sent unescaped, sensitive-looking fields in results, and large reads without a limit; `hazards: false` (or `KREPIS_HAZARDS=0`) turns all of them off.
+- `advice: true` (or `KREPIS_ADVICE=1`) adds query advice. It reports:
+  - writes in a loop;
+  - a read followed by a write to the same document;
+  - independent reads run one after another;
+  - deep `skip`;
+  - `countDocuments({})`;
+  - large documents read without a projection.
+
+  These are informational and never fail `--fail`. On real applications most of them were true but not worth changing, so read each one at its call site before acting on it.
 
 See [Rules](RULES.md) for what each checks and its limits, and [Privacy](PRIVACY.md) for what they read.
+
+### Where the time goes
+
+```bash
+npx krepis report                          # Markdown: the 20 query shapes your app waited on longest
+npx krepis report --html                   # one self-contained file, krepis-report.html (--out to rename)
+npx krepis report .krepis --top 50
+```
+
+The report ranks every captured query shape by the total time the application waited for it, `getMore`s included, and gives each its count, mean and maximum, documents per command, routes and call sites. With `explain` on, it also shows the plan and the server's `queryShapeHash` (MongoDB 8.0 or later), the key that Atlas Query Insights and `$queryStats` use, so a shape can be looked up there. Call sites need the `mongodb` driver 6.4 or later. Findings on a shape are listed under it with an estimated saving where the rule measures one (KR-P002, KR-P007 to P009).
+
+The times are what the application waited for: round trip, server and driver. They are not server execution time. On seven open-source applications, the report's top ten and the server's (`$queryStats`) shared a median of 8 shapes. Where they differed, the report ranked frequent cheap reads higher, because each one also pays a round trip. Queries outside a unit of work (start-up, change streams, background jobs) are not captured and do not appear.
 
 ### Baselines and reports in CI
 
@@ -443,8 +472,9 @@ Bundling to ESM with esbuild while keeping `mongodb` external needs this banner,
 |---|---|
 | `KREPIS_DISABLED=1` | The analyser attaches nothing; `observe()` returns an inert observer. |
 | `KREPIS_CAPTURE=1` or a directory | Turns on capture without code changes (default directory `.krepis/`). An explicit `capture: false` wins. |
-| `KREPIS_EXPLAIN=1` | Turns on plan evidence (`explain: true`). An explicit `explain: false` wins. |
+| `KREPIS_EXPLAIN=1` | Turns on plan evidence (`explain: true`); `KREPIS_EXPLAIN=executionStats` also runs each read shape once more to count what it examines (KR-P015). An explicit `explain` option wins. |
 | `KREPIS_HAZARDS=1` | Turns on all hazard rules (`hazards: true`); `KREPIS_HAZARDS=0` turns them off, including KR-S001 and KR-S002, which are on by default. An explicit `hazards` option wins. |
+| `KREPIS_ADVICE=1` | Turns on query advice (`advice: true`). An explicit `advice` option wins. |
 
 ## Troubleshooting
 

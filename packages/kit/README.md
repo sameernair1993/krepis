@@ -2,7 +2,7 @@
 
 N+1 query analysis, query budgets, opt-in index and safety checks, and connection incident drills for MongoDB on Node.js. Attaches to an existing driver or Mongoose client; your data code does not change.
 
-> **Status: alpha.** Built and tested, but not yet used in production. APIs may change before v0.1. Feedback and issues are welcome on [GitHub](https://github.com/sameernair1993/krepis/issues).
+> **Status: 0.1.** Built and tested, but not yet used in production. While the version is 0.x, a minor release may change APIs; a patch release will not. Feedback and issues are welcome on [GitHub](https://github.com/sameernair1993/krepis/issues).
 
 ## Install
 
@@ -34,7 +34,7 @@ What it reports:
 - **KR-P002, N+1 (warning).** Reported only when an earlier read supplied the looked-up values, never for repetition alone. Each finding gives the parent query and field, the query count, serial or parallel execution, time spent and call sites.
 - **KR-P012, repeated lookup (information).** The same lookup repeated in one unit of work with no parent driving it. It never fails `--fail`.
 - **On by default:** operator injection signals and server-side JavaScript (KR-S001, KR-S002); `hazards: false` turns them off.
-- **Opt-in, for tests and CI.** `explain: true` adds collection scans, in-memory sorts and unindexed `$lookup`s, each with a suggested index (KR-P001, P010, P003). `hazards: true` adds unanchored regular expressions, sensitive-looking fields in results and large reads without a limit (KR-S003, S004, KR-P006).
+- **Opt-in, for tests and CI.** `explain: true` adds collection scans, in-memory sorts and unindexed `$lookup`s, each with a suggested index (KR-P001, P010, P003); `explain: { executionStats: true }` adds indexes that narrow little (KR-P015) by running each read shape once more. `hazards: true` adds regular expressions built from request input, sensitive-looking fields in results and large reads without a limit (KR-S003, S004, KR-P006). `advice: true` adds informational query advice (KR-P007 to P009, P011, P013, P014): writes in a loop, read-then-write, waterfalls, deep `skip`, whole-collection counts and large unprojected documents.
 
 In tests and CI:
 
@@ -47,6 +47,7 @@ await expectQueries(observer, { max: 3 }, () => request(app).get('/posts'));   /
 npx krepis analyze --update-baseline                       # record today's findings
 npx krepis analyze --baseline krepis-baseline.json --fail  # fail only on new ones
 npx krepis analyze --format sarif --output krepis.sarif    # for GitHub code scanning; or --format markdown
+npx krepis report --html                                   # query shapes ranked by the time your app waited on them
 ```
 
 Other frameworks: `observer.fastifyPlugin()`, `observer.koaMiddleware()`, `observer.honoMiddleware()`; NestJS on Express uses `observer.middleware()`.
@@ -68,7 +69,9 @@ npx krepis drill            # reads krepis.drill.{ts,mts,js,mjs}
 ## Limitations
 
 - Not yet used in production by anyone.
-- The default finding is N+1, with repeated lookups as information. The index and hazard checks are opt-in and have not yet been measured on the reference codebases.
+- The default finding is N+1, with repeated lookups as information. The index, plan and hazard checks are opt-in. They have been measured on seven open-source applications with seed data and scripted traffic, not on production traffic.
+- Call sites need the `mongodb` driver 6.4 or later. On older drivers, queries are reported without a call site.
+- The `queryShapeHash` in `krepis report` needs MongoDB 8.0 or later.
 
 ## Documentation
 

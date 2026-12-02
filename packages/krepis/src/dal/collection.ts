@@ -1,5 +1,6 @@
 import type { ClientSession, Collection as DriverCollection, Db, FindCursor, Document, MongoClient } from 'mongodb';
 import { activeAttempt, clientOf } from './transaction.ts';
+import { describePlan, type QueryPlan } from './plan.ts';
 import {
   applyDefaults,
   applyUpdateTimestamps,
@@ -341,6 +342,16 @@ export class Query<D, P = {}, S = {}> {
       throw new TypeError('Krepis: cursor() cannot load relations; use toArray() or all() with include()');
     }
     return this.#cursor(this.#bind.hide(this.#projection as Document | undefined), this.#bind.session()) as unknown as FindCursor<Project<D, P>>;
+  }
+
+  /**
+   * The server's plan for this read, without running it: whether it scans the collection or sorts in memory, the
+   * index that would serve it, and a sentence saying so. Runs outside any transaction (the server refuses `explain`
+   * inside one). Relations are not explained.
+   */
+  async explain(): Promise<QueryPlan> {
+    const cursor = this.#cursor(this.#bind.hide(this.#projection as Document | undefined), undefined);
+    return describePlan(await cursor.explain('queryPlanner'));
   }
 
   #cursor(projection: Document | undefined, session: ClientSession | undefined): FindCursor<Document> {

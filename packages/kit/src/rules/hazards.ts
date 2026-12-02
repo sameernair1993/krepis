@@ -19,6 +19,10 @@ export interface HazardOptions {
 
 const DEFAULT_SENSITIVE = /passw|secret|token|api_?key/i;
 const SERVER_JS = new Set(['$where', '$function', '$accumulator']);
+/** Stages that bound a pipeline's result, as for the data layer's `unboundedReads`. */
+const BOUNDING_STAGES = new Set(['$limit', '$count', '$sample']);
+/** First stages of pipelines that do not read documents. */
+const NOT_A_READ = new Set(['$changeStream', '$collStats', '$indexStats', '$currentOp', '$listSessions', '$planCacheStats']);
 /** Shapes tracked per observer; later shapes are not inspected. */
 const MAX_SHAPES = 2000;
 /** Call sites resolved per shape for KR-S001: stack formatting is the costly step, so it is bounded. */
@@ -88,6 +92,17 @@ function fieldKinds(filter: unknown): Map<string, string[] | 'scalar'> {
 
 function isRegex(v: unknown): boolean {
   return v instanceof RegExp || (typeof v === 'object' && v !== null && bsonType(v) === 'BSONRegExp');
+}
+
+/** KR-P006: a read whose result is not bounded by the command itself. */
+function isUnbounded(name: string, command: Record<string, unknown>): boolean {
+  if (name === 'find') {
+    const limit = command.limit;
+    return (limit === undefined || limit === null || String(limit) === '0') && !command.singleBatch;
+  }
+  if (name !== 'aggregate' || !Array.isArray(command.pipeline)) return false;
+  const stages = command.pipeline.map((s) => (isPlainObject(s) ? Object.keys(s)[0] : undefined));
+  return !NOT_A_READ.has(stages[0] ?? '') && !stages.some((k) => k !== undefined && BOUNDING_STAGES.has(k));
 }
 
 /** A filter with `field` (at the top level and in a top-level `$and`) replaced by a constant. */
@@ -188,11 +203,31 @@ function patternOf(v: unknown): string | undefined {
   return undefined;
 }
 
-const anchored = (pattern: string) => pattern.startsWith('^') || pattern.startsWith('\\A');
+const REGEX_META = /[\\^$.|?*+()[\]{}]/;
+const INPUT_STRINGS_LIMIT = 100;
+const INPUT_STRING_MAX = 1000;
 
-/** Fields of a filter matched by an unanchored regular expression. */
-function unanchoredFields(filter: unknown): string[] {
-  const out = new Set<string>();
+/** Strings in a parsed request input that would change meaning as a pattern: those with a metacharacter. */
+function metaStrings(value: unknown): string[] {
+  const out: string[] = [];
+  let budget = INPUT_WALK_LIMIT;
+  const walk = (v: unknown, depth: number) => {
+    if (--budget < 0 || depth > 16 || out.length >= INPUT_STRINGS_LIMIT) return;
+    if (typeof v === 'string') {
+      if (v.length <= INPUT_STRING_MAX && REGEX_META.test(v)) out.push(v);
+    } else if (Array.isArray(v)) {
+      for (const x of v) walk(x, depth + 1);
+    } else if (isPlainObject(v)) {
+      for (const k of Object.keys(v)) walk(v[k], depth + 1);
+    }
+  };
+  walk(value, 0);
+  return out;
+}
+
+/** Every regular-expression pattern in a filter, with the field it matches. */
+function patternsIn(filter: unknown): Array<{ field: string; pattern: string }> {
+  const out: Array<{ field: string; pattern: string }> = [];
   const visit = (f: unknown, depth: number) => {
     if (!isPlainObject(f) || depth > 8) return;
     for (const k of Object.keys(f)) {
@@ -210,16 +245,25 @@ function unanchoredFields(filter: unknown): string[] {
       }
       for (const c of candidates) {
         const p = patternOf(c);
-        if (p !== undefined && !anchored(p)) out.add(k);
+        if (p !== undefined) out.push({ field: k, pattern: p });
       }
     }
   };
   visit(filter, 0);
-  return [...out].sort();
+  return out;
 }
 
-/** Paths of keys matching `pattern` in a document, to depth 4; arrays are read through their first element. */
-function sensitivePaths(doc: unknown, pattern: RegExp): string[] {
+/** A value that can hold a secret: a string, binary data, or a container. Counts, flags, dates and ids cannot. */
+function secretLike(v: unknown): boolean {
+  if (typeof v === 'string' || Array.isArray(v) || isPlainObject(v)) return true;
+  return typeof v === 'object' && v !== null && bsonType(v) === 'Binary';
+}
+
+/**
+ * Paths of keys matching `pattern` whose value can hold a secret, in a document, to depth 4; arrays are read through
+ * their first element. Paths in `skip` (compared by equality in the filter: the caller had the value) are left out.
+ */
+function sensitivePaths(doc: unknown, pattern: RegExp, skip: (path: string) => boolean): string[] {
   const out: string[] = [];
   const visit = (v: unknown, path: string, depth: number) => {
     if (depth > 4 || out.length >= 20) return;
@@ -230,8 +274,8 @@ function sensitivePaths(doc: unknown, pattern: RegExp): string[] {
     if (!isPlainObject(v)) return;
     for (const k of Object.keys(v)) {
       const p = path ? `${path}.${k}` : k;
-      if (pattern.test(k)) out.push(p);
-      else visit(v[k], p, depth + 1);
+      if (!pattern.test(k)) visit(v[k], p, depth + 1);
+      else if (secretLike(v[k]) && !skip(p)) out.push(p);
     }
   };
   visit(doc, '', 0);
@@ -287,10 +331,7 @@ export class HazardInspector {
   /** At the start of a command, with its values (which are not kept). */
   command(ctx: WorkContext, record: CommandRecord, command: Record<string, unknown>, filter: unknown): void {
     if (record.commandName === 'getMore' || record.prefetch) return;
-    if (this.all && record.commandName === 'find') {
-      const limit = command.limit;
-      record.unbounded = (limit === undefined || limit === null || String(limit) === '0') && !command.singleBatch;
-    }
+    if (this.all) record.unbounded = isUnbounded(record.commandName, command);
     const s = this.state(record.fingerprint);
     if (!s) return;
     if (!s.analyzed) {
@@ -302,10 +343,7 @@ export class HazardInspector {
       s.fields = kinds.size === 0 ? undefined : new Map([...kinds].map(([field, kind]) => [field, { kind, rest: restOf(record, command, filter, field) }]));
       s.hasRegex = this.all && (record.shape.includes('"regex"') || record.shape.includes('"$regex"'));
     }
-    if (s.hasRegex && !s.reported.has('S003')) {
-      const fields = unanchoredFields(filter);
-      if (fields.length > 0) this.emit(s, 'S003', () => where(ctx, record), { rule: 'KR-S003', severity: 'info', fields, operators: ['$regex'] });
-    }
+    if (s.hasRegex && ctx.inputs && !s.reported.has('S003')) this.regexFromInput(s, ctx, record, filter);
     if (s.fields && ctx.inputs) this.fromInput(s, ctx, record, filter);
     if (s.fields && record.callSite && s.siteAttempts < SITE_ATTEMPTS) {
       s.siteAttempts++;
@@ -315,6 +353,29 @@ export class HazardInspector {
         this.injection(s, ctx, record, site);
       }
     }
+  }
+
+  // KR-S003: a pattern contains, verbatim, a string from the request that has a metacharacter. An escaped input does
+  // not appear verbatim, and one without a metacharacter matches only itself however it is used (ADR-062).
+  private regexFromInput(s: ShapeState, ctx: WorkContext, record: CommandRecord, filter: unknown): void {
+    const sources = ctx.inputs!.map((i) => {
+      const value = i.read();
+      if (!i.patterns || value !== i.patternsOf) {
+        i.patternsOf = value;
+        i.patterns = metaStrings(value);
+      }
+      return { source: i.source, strings: i.patterns };
+    }).filter((x) => x.strings.length > 0);
+    if (sources.length === 0) return;
+    const fields = new Set<string>();
+    let input: string | undefined;
+    for (const { field, pattern } of patternsIn(filter)) {
+      const hit = sources.find((x) => x.strings.some((str) => pattern.includes(str)));
+      if (!hit) continue;
+      fields.add(field);
+      input ??= hit.source;
+    }
+    if (input) this.emit(s, 'S003', () => where(ctx, record), { rule: 'KR-S003', severity: 'warn', fields: [...fields].sort(), operators: ['$regex'], input });
   }
 
   // KR-S001 from one request: an operator object in the filter is one the client sent (a JSON body, a parsed query
@@ -359,6 +420,8 @@ export class HazardInspector {
         this.siteFields.set(key, entry);
       }
       if (kind === 'scalar') entry.scalar = true;
+      // A value becoming `$in` is batching, not a client-chosen operator (ADR-060); request evidence still covers it.
+      else if (kind.every((op) => op === '$in')) continue;
       else entry.operators ??= { ops: kind, at: where(ctx, record, site), state: s };
       if (entry.scalar && entry.operators) {
         const op = entry.operators;
@@ -374,7 +437,7 @@ export class HazardInspector {
     const s = this.shapes.get(record.fingerprint);
     if (!s || s.replyChecked) return;
     s.replyChecked = true;
-    const fields = sensitivePaths(reply.docs(1)[0], this.sensitive);
+    const fields = sensitivePaths(reply.docs(1)[0], this.sensitive, (path) => s.fields?.get(path)?.kind === 'scalar');
     if (fields.length > 0) this.emit(s, 'S004', () => where(ctx, record), { rule: 'KR-S004', severity: 'info', fields, operators: [] });
   }
 
