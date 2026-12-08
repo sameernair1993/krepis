@@ -11,4 +11,5 @@ export type { AdviceOptions } from './rules/advice.ts';
 export { type ExplainStats } from './plan.ts';
 export { CAPTURE_VERSION, type CaptureOptions, type CaptureSetting, type CaptureStats } from './capture.ts';
 export { analysisJson, captureFiles, FAILING_HAZARDS, formatAnalysis, formatIndexPlan, groupAdviceFindings, groupFindings, groupHazardFindings, groupPlanFindings, loadCaptures, nPlusOneGroups, planIndexes, type AdviceGroup, type AnalyzeOptions, type FindingGroup, type HazardGroup, type IndexPlanEntry, type LoadedCaptures, type PlanGroup } from './analyze.ts';
+export { adviseDatabase, formatModelReports, MODEL_RULES, type AdviseOptions, type IndexUsage, type ModelFinding, type ModelReport, type ModelRule } from './advise.ts';
 export { BASELINE_VERSION, ciFindings, compareBaseline, formatMarkdown, formatSarif, readBaseline, writeBaseline, type Baseline, type BaselineEntry, type CiFinding } from './ci.ts';

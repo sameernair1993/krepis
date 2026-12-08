@@ -352,6 +352,16 @@ await observer.settled();   // wait for the last explains before the process exi
 
 See [Rules](RULES.md) for what each checks and its limits, and [Privacy](PRIVACY.md) for what they read.
 
+### Indexes and documents in the database
+
+```bash
+KREPIS_URI=mongodb://... npx krepis advise                   # every database but admin, local and config
+npx krepis advise --uri mongodb://.../app .krepis              # one database, with captures for "used by"
+npx krepis advise --db app --db audit --sample 5000 --json
+```
+
+`krepis advise` reads a live database: each collection's indexes, document count, `$indexStats` and a sample of documents. It reports redundant indexes, TTL indexes on fields that hold no date, unique indexes that documents lack the key of, and arrays of 1,000 or more elements (KR-M001 to KR-M004). It also lists every index with how often the server used it, least used first. With captures, each index also shows how many captured query shapes used it. It only reads, prints field paths and counts but not values, and prints the `hideIndex` / `dropIndex` commands for you to run. A user with the built-in `read` role is enough; usage counts also need `clusterMonitor`. See [Rules](RULES.md#modelling-m).
+
 ### Where the time goes
 
 ```bash

@@ -66,6 +66,7 @@ features:
       <li>Express middleware and an Apollo Server plugin</li>
       <li><code>krepis analyze</code>, with <code>--fail</code> for CI</li>
       <li><code>krepis report</code> to rank query shapes by the time spent waiting on them</li>
+      <li><code>krepis advise</code> to find redundant indexes in a live database, read-only</li>
       <li><code>krepis drill</code> to rehearse connection incidents</li>
     </ul>
     <a class="kr-more" href="GUIDE.html#the-analyser">Analyser guide →</a>

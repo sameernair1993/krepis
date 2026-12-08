@@ -294,6 +294,7 @@ krepis analyze --baseline krepis-baseline.json --fail   # fail only on findings 
 krepis indexes plan                  # createIndex calls for the plan findings in the captures; --json for scripts
 krepis report                        # query shapes ranked by total wait time, with plans, call sites and findings; --top n
 krepis report --html --out q.html    # one self-contained HTML file (default krepis-report.html)
+krepis advise --db app .krepis       # read-only: KR-M001–M004 and index use from a live database (KREPIS_URI or --uri); --json, --sample n
 ```
 
 Each finding is grouped with the same pattern from other requests (same query shape, parent and call site), so the report says how many units of work and which routes hit it.
@@ -326,6 +327,15 @@ await observer.settled();   // explains still running, then buffered capture lin
 ```
 
 `planIndexes(planFindings)` groups plan findings into one suggested index per collection, as `krepis indexes plan` prints them (`formatIndexPlan` renders the text). Findings are also kept on `observer.planFindings`, `observer.hazardFindings` and `observer.adviceFindings`; `observer.explainStats` counts explains sent and refused. `KREPIS_EXPLAIN=1`, `KREPIS_HAZARDS=1` and `KREPIS_ADVICE=1` turn them on without code changes (`KREPIS_EXPLAIN=executionStats` for the object form above). KR-S001 and KR-S002 run without `hazards: true`; `hazards: false` or `KREPIS_HAZARDS=0` turns them off. `groupAdviceFindings(loadCaptures(files).advice)` groups captured advice as `krepis analyze` prints it.
+
+From a live database, read-only (ADR-066):
+
+```ts
+import { adviseDatabase, formatModelReports, loadCaptures, captureFiles } from '@sameernair/krepis-kit';
+const report = await adviseDatabase(client.db('app'), { sample: 1000, arrayThreshold: 1000, captures: loadCaptures(captureFiles(['.krepis'])) });
+// report: { database, collections, documents, indexes, findings: ModelFinding[], usage: IndexUsage[], skipped }
+console.log(formatModelReports([report]));
+```
 
 `observer.holders()` names the queries holding connections for the connection watcher's KR-C006: `watchConnections(client, { holders: observer.holders() })` (see Connections → Checkout waits). Only commands inside a unit of work are named. Give it to one watcher.
 
