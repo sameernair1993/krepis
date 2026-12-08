@@ -48,6 +48,7 @@ npx krepis analyze --update-baseline                       # record today's find
 npx krepis analyze --baseline krepis-baseline.json --fail  # fail only on new ones
 npx krepis analyze --format sarif --output krepis.sarif    # for GitHub code scanning; or --format markdown
 npx krepis report --html                                   # query shapes ranked by the time your app waited on them
+KREPIS_URI=mongodb://... npx krepis advise                 # redundant indexes, index use and modelling checks, read-only
 ```
 
 Other frameworks: `observer.fastifyPlugin()`, `observer.koaMiddleware()`, `observer.honoMiddleware()`; NestJS on Express uses `observer.middleware()`.

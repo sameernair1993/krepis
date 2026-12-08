@@ -193,6 +193,29 @@ These rules do not need to know what is going wrong, only that the client is pay
 
 A connection that served work and then idled out is shrinkage, not cost. Losing connections without replacing them is not a loop either, because no new logins are made. Error-level findings from I001, I002, C008 and C009 trigger a **flight recorder** dump (see [Connections](CONNECTIONS.md)).
 
+## Modelling (M)
+
+From `krepis advise` (or `adviseDatabase(db)` in the kit), which reads a live database rather than captures: each collection's indexes, its estimated count, `$indexStats` and a `$sample` of 1,000 documents (`--sample`). It never writes and never creates or drops an index; a fix that does is printed as a command. Sampled values are read in memory for their types, array lengths and key presence. The report holds field paths, type names and counts, never a value. Views, time-series collections and `system.*` are skipped, and a command the user may not run is skipped with the server's reason (ADR-066).
+
+| ID | Rule | Fires when | Severity |
+|---|---|---|---|
+| KR-M001 | Redundant index | A plain ascending/descending index (not `_id_`, unique, sparse, partial, TTL or hidden) whose key is a prefix of another plain index's key, in the same directions or all reversed. The longer index is not unique, sparse, partial or hidden, and has the same collation. It serves every query the shorter one serves. | info |
+| KR-M002 | TTL index on a non-date field | A sampled document holds something other than a date (or an array containing one) in a TTL index's field. Such a document never expires. A missing field or `null` does not count. | warn |
+| KR-M003 | Unique index with a missing key | A unique index, neither partial nor sparse, and a sampled document that has none of its key's fields. The index holds a null key for it, and the next insert without them fails with a duplicate key error. | warn |
+| KR-M004 | Large array | A sampled document holds an array of 1,000 or more elements (`arrayThreshold`). With captures, it counts the captured update shapes that `$push` or `$addToSet` to that path without `$slice`. | info |
+
+Fixes: KR-M001 names the covering index and prints `hideIndex`, then `dropIndex`, to check before removing it from the schema (a Mongoose `index: true` or `autoIndex` puts it back otherwise). KR-M002: store a date. KR-M003: a partial index on `{ field: { $exists: true } }`, or make the field required. KR-M004: `$push` with `$each` and `$slice`, or a collection of its own.
+
+With captures (`krepis advise .krepis`), each index also gets a **used by** count: the captured shapes whose explained plan used it. The report lists every index other than `_id_`, least used first, with `$indexStats` accesses. Those accesses count from the server's start or the index's build, on the node read only, so an index used on another member, or before a restart, shows 0. The built-in `read` role cannot run `$indexStats`; the run completes with the same findings and no usage table.
+
+**Measured** on seven open-source applications with their seed data (ADR-066). KR-M001 found 25 indexes, 21 on LibreChat and 4 on GrowthBook. With all 25 dropped and the same traffic run again, no new plan finding appeared, and each of the 12 query shapes that had used one used its covering index. KR-M002 to KR-M004 found nothing; the rules fire on their planted cases and not on their controls.
+
+**Known limits.**
+- One sample: a document that breaks KR-M002 or KR-M003 can be missed when it is rare. Reference seed data (a few hundred documents per collection) gave these three rules nothing to find.
+- KR-M003 counts a missing field only. A field set to `null` has the same effect on the index and is not reported.
+- KR-M001 does not weigh what the longer index costs. A query that read only the shorter index's field (a covered query) may now fetch documents.
+- KR-M004 walks the first 1,000 elements of each array and 20 levels of nesting.
+
 ## Adding a rule
 
 1. Define required inputs and the evidence it produces.

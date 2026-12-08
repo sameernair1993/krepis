@@ -32,6 +32,12 @@ Usage:
       plan, call sites, routes and the findings on it, each with an estimated saving where
       a rule measures one. Markdown on stdout; --html writes one self-contained HTML file
       (to --out, default krepis-report.html).
+  krepis advise [paths...] [--db name]... [--sample 1000] [--json] [--uri uri]
+      Read a database (KREPIS_URI or --uri) for redundant indexes, TTL on non-dates, unique
+      indexes with a missing key, large arrays (KR-M001 to KR-M004) and index use. Read-only;
+      prints paths and counts, never values. Captures (default .krepis/) add "used by".
+      --db      repeat or comma-separate; default the URI's, else all but admin, local, config
+      --sample  documents sampled per collection (default 1000)
   krepis init
       Create .krepis/ and add it to .gitignore.
   krepis drill [config] [--scenario a,b] [--json] [--keep] [--image ref] [--dump-dir dir]
@@ -52,14 +58,15 @@ interface Parsed { positional: string[]; flags: Map<string, string | true> }
 function parse(argv: string[]): Parsed {
   const positional: string[] = [];
   const flags = new Map<string, string | true>();
-  const valued = new Set(['--rtt', '--pool', '--scenario', '--image', '--dump-dir', '--format', '--output', '--baseline', '--out', '--top']);
+  const valued = new Set(['--rtt', '--pool', '--scenario', '--image', '--dump-dir', '--format', '--output', '--baseline', '--out', '--top', '--db', '--sample', '--uri']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
-      if (eq > 0) flags.set(a.slice(0, eq), a.slice(eq + 1));
-      else if (valued.has(a) && i + 1 < argv.length) flags.set(a, argv[++i]!);
-      else flags.set(a, true);
+      const [name, value] = eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : valued.has(a) && i + 1 < argv.length ? [a, argv[++i]!] : [a, true as const];
+      const prev = flags.get(name);
+      // --db repeats; every other flag keeps its last value.
+      flags.set(name, name === '--db' && typeof prev === 'string' && typeof value === 'string' ? `${prev},${value}` : value);
     } else {
       positional.push(a);
     }
@@ -198,6 +205,40 @@ function init(): number {
   return 0;
 }
 
+async function advise(args: Parsed): Promise<number> {
+  const known = new Set(['--db', '--sample', '--json', '--uri']);
+  for (const f of args.flags.keys()) if (!known.has(f)) fail(`unknown option ${f}`);
+  const uri = stringFlag(args, '--uri') ?? process.env.KREPIS_URI;
+  if (!uri) fail('advise needs a connection string: set KREPIS_URI or pass --uri');
+  const sample = numbers(args.flags.get('--sample'), '--sample')?.[0];
+  if (sample !== undefined && (!Number.isInteger(sample) || sample < 1)) fail('--sample: expected a whole number of at least 1');
+  const paths = args.positional.length > 0 ? args.positional : existsSync('.krepis') ? ['.krepis'] : [];
+  const captures = paths.length > 0 ? loadCaptures(captureFiles(paths)) : undefined;
+  const { MongoClient } = await import('mongodb');
+  const { adviseDatabase, formatModelReports } = await import('./advise.ts');
+  const client = new MongoClient(uri, { appName: 'krepis advise', serverSelectionTimeoutMS: 10_000 });
+  try {
+    let names = stringFlag(args, '--db')?.split(',').map((s) => s.trim()).filter(Boolean) ?? [];
+    if (names.length === 0) {
+      const fromUri = /^mongodb(?:\+srv)?:\/\/[^/?]*\/([^?]+)/.exec(uri)?.[1];
+      if (fromUri) names = [decodeURIComponent(fromUri)];
+      else {
+        const { databases } = await client.db('admin').admin().listDatabases({ nameOnly: true, authorizedDatabases: true });
+        names = databases.map((d) => d.name).filter((n) => !['admin', 'local', 'config'].includes(n)).sort();
+      }
+    }
+    const reports = [];
+    for (const name of names) reports.push(await adviseDatabase(client.db(name), { sample, captures }));
+    process.stdout.write((args.flags.has('--json') ? JSON.stringify(reports, null, 2) : formatModelReports(reports)) + '\n');
+    return 0;
+  } catch (error) {
+    // The driver's message names the host at most; the URI (and its credentials) is never printed.
+    fail(`advise: ${(error as Error).message}`);
+  } finally {
+    await client.close();
+  }
+}
+
 const DRILL_FILES = ['krepis.drill.ts', 'krepis.drill.mts', 'krepis.drill.js', 'krepis.drill.mjs'];
 
 async function drill(args: Parsed): Promise<number> {
@@ -272,6 +313,9 @@ switch (wantsHelp ? 'help' : command) {
     break;
   case 'drill':
     process.exitCode = await drill(args);
+    break;
+  case 'advise':
+    process.exitCode = await advise(args);
     break;
   case undefined:
   case 'help':

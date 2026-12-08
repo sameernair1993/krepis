@@ -35,6 +35,8 @@ These read values in memory, inside your process, and record names only:
 
 `krepis analyze` reads capture files only. It does not connect to your database.
 
+`krepis advise` does connect, to the URI you give it, and only reads: index lists, counts, `$indexStats` and a `$sample` of documents per collection (1,000 by default). The sampled documents are read in memory for their types, array lengths and which fields are present, and released per collection. Its output holds database, collection, index and field names, type names and counts; a test asserts that a value planted in every kind of field reaches neither the text nor the JSON. It never prints the URI.
+
 ## Storage and retention
 
 - Captures live in `.krepis/` by default (add it to `.gitignore`; `krepis init` does this).
